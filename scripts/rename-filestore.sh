@@ -41,7 +41,10 @@
 # kubelet never applies fsGroup on a JuiceFS RWX mount
 # (fsGroupPolicy=ReadWriteOnceWithFSType), so as uid 100 the rename below
 # dies with EACCES and Odoo could not write the tree afterwards either.
-# Same trap restore-extract.sh documents; same remedy: chown at the end.
+# Same trap restore-extract.sh documents; same remedy: fix the owner at the
+# end.  A driver that preserves ownership leaves nothing to fix, so only the
+# entries with the wrong owner are changed: an unconditional `chown -R` writes
+# to every inode, which took 19 of the 35 minutes of a 134k-file refresh.
 #
 # Some attachments are legitimately absent: the snapshot is requested before
 # the DB dump starts, so on a busy instance rows created in between reference
@@ -78,9 +81,27 @@ TGT_DIR="${FS}/${TGT_DB}"
 # lazily mkdirs sessions/ at the mount root on first request, and a
 # root-owned, non-world-writable root there is the health-500 in #156.
 finish() {
-    chown -R "$OWNER" "$MOUNT"
+    python3 -c '
+import os, sys
+mount, owner = sys.argv[1:3]
+uid, gid = (int(x) for x in owner.split(":"))
+seen = changed = 0
+def fix(path, st):
+    global seen, changed
+    seen += 1
+    if (st.st_uid, st.st_gid) != (uid, gid):
+        os.chown(path, uid, gid, follow_symlinks=False)
+        changed += 1
+def stop(error):
+    raise error
+fix(mount, os.lstat(mount))
+for folder, _, _ in os.walk(mount, onerror=stop):
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            fix(entry.path, entry.stat(follow_symlinks=False))
+print(f"owner {owner}: {changed} of {seen} entries changed")
+' "$MOUNT" "$OWNER"
     echo "=== Filestore rename complete (owner $OWNER) ==="
-    du -sh "$TGT_DIR" 2>/dev/null || true
 }
 
 not_landed() {

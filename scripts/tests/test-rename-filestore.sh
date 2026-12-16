@@ -15,7 +15,8 @@
 #   2. Merge path     — target pre-exists → copytree merge + drop src
 #   3. Identical names— SRC_DB == TGT_DB → no-op, verify in place
 #   4. Nothing to do  — no dirs and no attachments referenced → create tgt
-#   5. Ownership      — root-owned clone → uid 100 can write afterwards
+#   5. Ownership      — root-owned clone → uid 100 can write afterwards,
+#                       and a second run has no owner left to change
 #                       (docker; skipped when docker is unavailable)
 #   6. Not landed     — no dirs but attachments referenced → fail, create nothing
 #   7. Incomplete     — a referenced file missing → fail, source untouched
@@ -161,7 +162,8 @@ if command -v docker >/dev/null 2>&1; then
         echo content-a > /var/lib/odoo/filestore/odoo_src/aa/f1 &&
         chown -R 0:0 /var/lib/odoo && chmod -R u=rwX,go=rX /var/lib/odoo'
     echo "aa/f1|10|0" > "$ATTACHMENTS_FILE"
-    docker run --rm -u 0 \
+    run_case5() {
+        docker run --rm -u 0 \
         -v "$ROOT:/var/lib/odoo" \
         -v "$SCRIPT:/rename-filestore.sh:ro" \
         -v "$LIB:/filestore-verify.sh:ro" \
@@ -171,8 +173,14 @@ if command -v docker >/dev/null 2>&1; then
         -e ATTACHMENTS_FILE=/attachments \
         -e HOST -e PORT -e USER -e PASSWORD -e DB_NAME \
         -e SRC_DB=odoo_src -e TGT_DB=odoo_tgt -e FILESTORE=/var/lib/odoo \
-        alpine:3.20 sh -c 'apk add -q bash python3 && bash /rename-filestore.sh' >/dev/null \
-        || { cleanup_case5; fail "case5: script failed on a root-owned tree"; }
+        alpine:3.20 sh -c 'apk add -q bash python3 && bash /rename-filestore.sh'
+    }
+    # A dangling symlink must be re-owned itself, not followed.
+    docker run --rm -u 0 -v "$ROOT:/w" alpine:3.20 ln -s /nonexistent /w/dangling
+    OUT=$(run_case5) || { echo "$OUT" >&2; cleanup_case5; fail "case5: script failed on a root-owned tree"; }
+    WRONG=$(docker run --rm -u 0 -v "$ROOT:/w" alpine:3.20 \
+        sh -c 'find /w \( ! -user 100 -o ! -group 101 \)')
+    [ -z "$WRONG" ] || { cleanup_case5; fail "case5: wrong owner left on: $WRONG"; }
     # Explicitly no fsGroup — the script's contract, not kubelet's.
     docker run --rm -u 100:101 -v "$ROOT:/var/lib/odoo" alpine:3.20 sh -c '
         [ "$(cat /var/lib/odoo/filestore/odoo_tgt/aa/f1)" = content-a ] || exit 10
@@ -180,6 +188,10 @@ if command -v docker >/dev/null 2>&1; then
         mkdir /var/lib/odoo/sessions || exit 12
         mkdir /var/lib/odoo/filestore/odoo_tgt/bb || exit 13' \
         || { rc=$?; cleanup_case5; fail "case5: uid 100 cannot use the tree after rename (rc=$rc)"; }
+    # uid 100's own new entries above are 100:101 too: nothing left to change.
+    OUT=$(run_case5) || { echo "$OUT" >&2; cleanup_case5; fail "case5: second run failed"; }
+    echo "$OUT" | grep -q "owner 100:101: 0 of " \
+        || { echo "$OUT" >&2; cleanup_case5; fail "case5: correct owners were rewritten"; }
     cleanup_case5
     echo "ok: case5 root-owned clone is usable by uid 100 afterwards"
 else

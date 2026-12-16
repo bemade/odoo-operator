@@ -48,6 +48,13 @@
 #
 # With FILESTORE_PIT unset every referenced file is required (strict mode).
 #
+# ── Walk, do not look up ────────────────────────────────────────────────────
+#
+# Sizes are collected in one walk of the tree rather than with one stat() per
+# row.  On a network filesystem each lookup by path is a round trip to the
+# metadata server, while a directory listing brings its entries' attributes
+# along (measured on JuiceFS: 1.7 ms per file by path, 0.2 ms by walking).
+#
 # Required env vars:
 #   HOST, PORT, USER, PASSWORD — PostgreSQL connection
 #   DB_NAME                    — database whose ir_attachment is the authority
@@ -109,6 +116,19 @@ if pit:
 else:
     print("no point in time given: every referenced file is required")
 
+sizes = {}
+for folder, _, _ in os.walk(root):
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file():
+                        sizes[os.path.relpath(entry.path, root)] = entry.stat().st_size
+                except OSError:
+                    pass  # unreadable counts as missing
+    except OSError:
+        pass
+
 required = missing = short = late = late_absent = 0
 examples = []
 with open(listing) as fh:
@@ -126,15 +146,12 @@ with open(listing) as fh:
         except ValueError:
             written = 0.0
         is_required = cutoff is None or written <= cutoff
-        path = os.path.join(root, name)
-        try:
-            actual = os.stat(path).st_size
-            problem = None
-            if expected >= 0 and actual != expected:
-                problem = f"{name} is {actual}B, expected {expected}B"
-        except OSError:
+        actual = sizes.get(os.path.normpath(name))
+        problem = None
+        if actual is None:
             problem = "missing " + name
-            actual = None
+        elif expected >= 0 and actual != expected:
+            problem = f"{name} is {actual}B, expected {expected}B"
         if not is_required:
             late += 1
             if problem:
