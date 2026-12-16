@@ -3,13 +3,15 @@
 # filestore PVC (the copy path of a staging refresh).  Both PVCs are mounted
 # on this single pod; the copy is entirely local to the pod.
 #
-# The copy REPLACES the target filestore rather than merging into it, and is
-# verified before it replaces anything:
+# The copy REPLACES the target filestore rather than merging into it, and can
+# be verified before it replaces anything:
 #
 #   1. copy filestore/<SRC_DB> into a sibling, filestore/<TGT_DB>.refresh-new,
 #      on the target volume;
 #   2. verify that copy against ir_attachment (filestore-verify.sh): every
-#      file the database references must be there at its recorded size;
+#      file the database references must be there at its recorded size.
+#      Opt-in with VERIFY_FILESTORE, except when the source tree is absent:
+#      that is always checked, and correct only if no file is required;
 #   3. only then swap it in for filestore/<TGT_DB> and drop the old tree.
 #
 # Any failure before the swap leaves the existing target untouched.  A merge
@@ -36,6 +38,7 @@
 #   DB_NAME         — database whose ir_attachment is the authority
 # Optional:
 #   FILESTORE_PIT   — override the copy-start point in time (RFC 3339 UTC)
+#   VERIFY_FILESTORE — "true" to check every attachment before the swap
 #
 # V1 limitation: both PVCs must be in the same namespace (K8s PVCs are
 # namespace-scoped).  Cross-namespace support is a future enhancement
@@ -56,7 +59,9 @@ TGT_DIR="${TGT_FILESTORE}/filestore/${TGT_DB}"
 NEW_DIR="${TGT_DIR}.refresh-new"
 OLD_DIR="${TGT_DIR}.refresh-old"
 
-echo "=== Clone filestore: $SRC_DIR -> $TGT_DIR (verified against $DB_NAME) ==="
+VERIFY="${VERIFY_FILESTORE:-false}"
+
+echo "=== Clone filestore: $SRC_DIR -> $TGT_DIR (check every file: $VERIFY) ==="
 
 # An earlier attempt killed between the swap's two renames left no target at
 # all: put the old one back before anything else, so the target is never
@@ -96,12 +101,13 @@ print(f"copied {copied} file(s), reused {linked} unchanged file(s) from the old 
 ' "$SRC_DIR" "$NEW_DIR" "$TGT_DIR"
 else
     # Correct only if the database references no file older than the copy;
-    # the verification below decides.
+    # the verification below decides, requested or not.
     echo "Source filestore directory absent"
     mkdir -p "$NEW_DIR"
+    VERIFY=true
 fi
 
-if ! verify_filestore "$NEW_DIR"; then
+if [ "$VERIFY" = true ] && ! verify_filestore "$NEW_DIR"; then
     rm -rf "$NEW_DIR"
     echo "ERROR: the copy of $SRC_DIR is incomplete; $TGT_DIR left untouched." >&2
     exit 1
@@ -115,4 +121,3 @@ mv "$NEW_DIR" "$TGT_DIR"
 rm -rf "$OLD_DIR"
 
 echo "=== Filestore clone complete ==="
-du -sh "$TGT_DIR" 2>/dev/null || true

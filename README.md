@@ -186,6 +186,30 @@ Requirements and limits:
   (or it has been copied separately), the refreshed database's
   `ir_attachment` rows point at objects the staging instance cannot read.
 
+#### Checking the cloned filestore
+
+Some CSI drivers report a volume restored from a snapshot as ready before its
+files are there, or hand the files back owned by `root`. If yours does, annotate
+the StorageClass:
+
+```yaml
+metadata:
+  annotations:
+    bemade.org/verify-cloned-filestore: "true"
+```
+
+Every refresh onto that class then checks each attachment the database
+references (present, right size) before putting the filestore in place, and a
+snapshot refresh also resets the owner of every file. Both visit the whole tree,
+which can take longer than the clone itself on a network filesystem, so they are
+off by default. JuiceFS needs this with CSI drivers that clone asynchronously or
+without preserving ownership (fixed in 0.33.0).
+
+`spec.verifyFilestore` on an `OdooStagingRefreshJob` overrides the class, either
+way, for that refresh. Whatever the setting, a refresh fails if the source
+filestore is absent while the database references files; an incomplete one is
+caught only by the full check.
+
 ### Gateway API Support
 
 By default the operator creates a `networking.v1/Ingress` for each instance. If your

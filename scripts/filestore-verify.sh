@@ -11,6 +11,16 @@
 # this is an exact statement of what Odoo will try to read, not a proxy for
 # it.  Size is checked too: a half-written file exists but is short.
 #
+# ── When it runs ────────────────────────────────────────────────────────────
+#
+# Checking every file is slow on a network filesystem (one metadata round trip
+# each) and only worth it on storage whose driver can hand over an incomplete
+# volume, so it is opt-in: the scripts run it when VERIFY_FILESTORE is "true",
+# which the operator derives from the target's StorageClass or from the refresh
+# job.  Without it they still call verify_filestore in one case: the source
+# tree is absent altogether.  Then the only question is whether the database
+# requires any file at all.
+#
 # ── Point in time ───────────────────────────────────────────────────────────
 #
 # The filestore and the database are captured at different moments.  On the

@@ -23,6 +23,10 @@
 #                        rolled back before the next attempt copies
 #   8. Unchanged files — reused from the old target (hard link), not copied,
 #                        so the swap needs room for the delta only
+#
+# Cases 1-8 run with VERIFY_FILESTORE=true.  Without it (the default):
+#   9. Old file gone   — copied and swapped in without asking the database
+#  10. Empty source    — old attachments referenced → still fail
 
 set -euo pipefail
 
@@ -39,12 +43,14 @@ STUB_DIR=$(mktemp -d)
 trap 'rm -rf "$STUB_DIR"' EXIT
 cat > "$STUB_DIR/psql" <<'EOF'
 #!/usr/bin/env bash
+[ -z "${PSQL_CALLED:-}" ] || touch "$PSQL_CALLED"
 cat "$ATTACHMENTS_FILE"
 EOF
 chmod +x "$STUB_DIR/psql"
 export PATH="$STUB_DIR:$PATH"
 export HOST=stub PORT=5432 USER=stub PASSWORD=stub DB_NAME=odoo_tgt
 export SRC_DB=odoo_src TGT_DB=odoo_tgt
+export VERIFY_FILESTORE=true
 
 NOW=$(date +%s)
 OLD=$((NOW - 86400))     # long before the copy started
@@ -190,5 +196,36 @@ bash "$SCRIPT" >/dev/null
 [ "$(cat "$TGT/ab/new")" = new-in-src ]       || fail "case8: new file not copied"
 teardown_case
 echo "ok: case8 unchanged files reused from the old target"
+
+# ── Default: no file check ───────────────────────────────────────────────
+unset VERIFY_FILESTORE
+
+# ── Case 9: a referenced file missing from the source → copied anyway ────
+setup_case
+mkdir -p "$SRC/ab" "$TGT/zz"
+echo "from-src" > "$SRC/ab/f1"
+echo "stale" > "$TGT/zz/stale"
+echo "cd/gone|10|$OLD" > "$ATTACHMENTS_FILE"
+PSQL_CALLED="$WORK/psql-called" bash "$SCRIPT" >/dev/null \
+    || fail "case9: failed although the check is off"
+[ "$(cat "$TGT/ab/f1")" = from-src ] || fail "case9: copy not swapped in"
+[ ! -e "$TGT/zz/stale" ]              || fail "case9: stale target-only file survived"
+[ ! -e "$WORK/psql-called" ]         || fail "case9: queried the database although the check is off"
+no_leftovers case9
+teardown_case
+echo "ok: case9 default copies without checking"
+
+# ── Case 10: source absent, old attachments referenced → fail all the same
+setup_case
+mkdir -p "$TGT/ab"
+echo "previous" > "$TGT/ab/keep"
+echo "ab/f1|10|$OLD" > "$ATTACHMENTS_FILE"
+if bash "$SCRIPT" >/dev/null 2>&1; then
+    fail "case10: empty source accepted although old attachments are referenced"
+fi
+[ "$(cat "$TGT/ab/keep")" = previous ] || fail "case10: target modified on failure"
+no_leftovers case10
+teardown_case
+echo "ok: case10 default still refuses an empty source"
 
 echo "PASS: all clone-filestore.sh cases"
