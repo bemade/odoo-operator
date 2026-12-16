@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.0](https://github.com/bemade/odoo-operator/compare/v2.9.1...v2.10.0) (2026-12-16)
+
+
+### Features
+
+* **refresh:** make the cloned filestore check opt-in ([#223](https://github.com/bemade/odoo-operator/issues/223)) ([390dcdb](https://github.com/bemade/odoo-operator/commit/390dcdbfb5fad6338b3b0f021991f712f3e2ceeb))
+
 ## [2.9.1](https://github.com/bemade/odoo-operator/compare/v2.9.0...v2.9.1) (2026-11-05)
 
 
