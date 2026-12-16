@@ -2,6 +2,28 @@ apiVersion: v1
 entries:
   odoo-operator:
   - apiVersion: v2
+    appVersion: 2.10.0
+    created: "2026-12-16T20:46:02.312290373Z"
+    description: A Kubernetes operator for managing Odoo instances
+    digest: 61164b06e75431e2c4c6627c6629cc4a4e8f1e3480eac1fbcbadb846509b04dc
+    home: https://github.com/bemade/odoo-operator
+    keywords:
+    - odoo
+    - operator
+    - kubernetes
+    - bemade
+    maintainers:
+    - email: marc@bemade.org
+      name: Bemade Inc.
+      url: https://bemade.org
+    name: odoo-operator
+    sources:
+    - https://github.com/bemade/odoo-operator
+    type: application
+    urls:
+    - https://github.com/bemade/odoo-operator/releases/download/odoo-operator-2.10.0/odoo-operator-2.10.0.tgz
+    version: 2.10.0
+  - apiVersion: v2
     appVersion: 2.9.1
     created: "2026-11-05T17:59:57.395117795Z"
     description: A Kubernetes operator for managing Odoo instances
@@ -1409,4 +1431,4 @@ entries:
     urls:
     - https://github.com/bemade/odoo-operator/releases/download/odoo-operator-0.13.0/odoo-operator-0.13.0.tgz
     version: 0.13.0
-generated: "2026-11-05T17:59:57.395353016Z"
+generated: "2026-12-16T20:46:02.312435622Z"
