@@ -100,6 +100,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Hosted runners come logged in to Docker Hub with GitHub's own
+      # credentials.  When Docker Hub rejects those, every pull fails, public
+      # images included (docker/setup-buildx-action#509).  Pull anonymously.
+      # This leaves the GHCR login alone.
+      - name: Log out of Docker Hub
+        run: docker logout
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -153,6 +160,13 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Hosted runners come logged in to Docker Hub with GitHub's own
+      # credentials.  When Docker Hub rejects those, every pull fails, public
+      # images included (docker/setup-buildx-action#509).  Pull anonymously.
+      # This leaves the GHCR login alone.
+      - name: Log out of Docker Hub
+        run: docker logout
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
