@@ -64,6 +64,19 @@ pub struct OdooStagingRefreshJobSpec {
     #[serde(default)]
     pub skip_filestore: bool,
 
+    /// Check every attachment the cloned database references (present, right
+    /// size) before the filestore is put in place, and reset the owner of
+    /// every file after a snapshot clone.  For storage whose CSI driver can
+    /// report a volume as ready before it is populated, or that loses file
+    /// ownership.  Slow on a network filesystem: it visits every file.
+    ///
+    /// Unset follows the target's StorageClass: on when it is annotated
+    /// `bemade.org/verify-cloned-filestore: "true"`, off otherwise.  A source
+    /// filestore that is absent altogether, while the database references
+    /// files, always fails the refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_filestore: Option<bool>,
+
     /// Whether to run `odoo neutralize` after the copy.  Defaults true.
     /// Should only be set to false for same-domain copies where the
     /// caller has some other guarantee no emails can escape.  Even when

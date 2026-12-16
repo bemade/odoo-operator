@@ -1,5 +1,6 @@
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Container, PersistentVolumeClaim};
+use k8s_openapi::api::storage::v1::StorageClass;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -1423,7 +1424,64 @@ async fn staging_refresh_rename_job_waits_for_db_clone_and_reads_temp_db() -> an
         .expect("tempDbName recorded");
     let (_, mains) = job_containers(c, ns, &fs_job).await;
     assert_eq!(env_value(&mains[0], "DB_NAME"), Some(temp_db));
+    // Neither the refresh nor the StorageClass asks for the per-file check.
+    assert_eq!(
+        env_value(&mains[0], "VERIFY_FILESTORE").as_deref(),
+        Some("false")
+    );
 
+    source_ready.abort();
+    Ok(())
+}
+
+/// The per-file check follows the annotation on the target's StorageClass,
+/// and `spec.verifyFilestore` overrides it.  Runs on the copy path: the
+/// target's class differs from the source's.
+#[tokio::test]
+async fn staging_refresh_verify_follows_storage_class_unless_overridden() -> anyhow::Result<()> {
+    let ctx = TestContext::new("src-ver").await;
+    let (c, ns) = (&ctx.client, ctx.ns.as_str());
+    let source_ready = fast_track_to_running(&ctx, "src-ver-init").await;
+
+    let class = format!("{ns}-verify");
+    let classes: Api<StorageClass> = Api::all(c.clone());
+    let sc: StorageClass = serde_json::from_value(json!({
+        "apiVersion": "storage.k8s.io/v1",
+        "kind": "StorageClass",
+        "metadata": {
+            "name": class,
+            "annotations": { "bemade.org/verify-cloned-filestore": "true" },
+        },
+        "provisioner": "example.com/csi",
+    }))
+    .unwrap();
+    classes.create(&PostParams::default(), &sc).await?;
+
+    for (target, spec, expected) in [
+        ("tgt-ver-class", json!({}), "true"),
+        ("tgt-ver-off", json!({ "verifyFilestore": false }), "false"),
+    ] {
+        let refresh = format!("{target}-refresh");
+        create_target(
+            c,
+            ns,
+            target,
+            json!({ "storageSize": "1Gi", "storageClass": class }),
+        )
+        .await;
+        create_refresh(c, ns, &refresh, target, "src-ver", spec).await;
+        let db_job = wait_for_refresh_sub_job(c, ns, &refresh, "dbJobName").await;
+        fake_job_succeeded(c, ns, &db_job).await;
+        let fs_job = wait_for_refresh_sub_job(c, ns, &refresh, "filestoreJobName").await;
+        let (_, mains) = job_containers(c, ns, &fs_job).await;
+        assert_eq!(
+            env_value(&mains[0], "VERIFY_FILESTORE").as_deref(),
+            Some(expected),
+            "{target}"
+        );
+    }
+
+    classes.delete(&class, &Default::default()).await?;
     source_ready.abort();
     Ok(())
 }

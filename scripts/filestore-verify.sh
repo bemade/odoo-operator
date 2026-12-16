@@ -11,6 +11,16 @@
 # this is an exact statement of what Odoo will try to read, not a proxy for
 # it.  Size is checked too: a half-written file exists but is short.
 #
+# ── When it runs ────────────────────────────────────────────────────────────
+#
+# Checking every file is slow on a network filesystem (one metadata round trip
+# each) and only worth it on storage whose driver can hand over an incomplete
+# volume, so it is opt-in: the scripts run it when VERIFY_FILESTORE is "true",
+# which the operator derives from the target's StorageClass or from the refresh
+# job.  Without it they still call verify_filestore in one case: the source
+# tree is absent altogether.  Then the only question is whether the database
+# requires any file at all.
+#
 # ── Point in time ───────────────────────────────────────────────────────────
 #
 # The filestore and the database are captured at different moments.  On the
@@ -47,13 +57,6 @@
 # query returns is the true one and is compared to the PIT in Python, in UTC.
 #
 # With FILESTORE_PIT unset every referenced file is required (strict mode).
-#
-# ── Walk, do not look up ────────────────────────────────────────────────────
-#
-# Sizes are collected in one walk of the tree rather than with one stat() per
-# row.  On a network filesystem each lookup by path is a round trip to the
-# metadata server, while a directory listing brings its entries' attributes
-# along (measured on JuiceFS: 1.7 ms per file by path, 0.2 ms by walking).
 #
 # Required env vars:
 #   HOST, PORT, USER, PASSWORD — PostgreSQL connection
@@ -116,19 +119,6 @@ if pit:
 else:
     print("no point in time given: every referenced file is required")
 
-sizes = {}
-for folder, _, _ in os.walk(root):
-    try:
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                try:
-                    if entry.is_file():
-                        sizes[os.path.relpath(entry.path, root)] = entry.stat().st_size
-                except OSError:
-                    pass  # unreadable counts as missing
-    except OSError:
-        pass
-
 required = missing = short = late = late_absent = 0
 examples = []
 with open(listing) as fh:
@@ -146,12 +136,15 @@ with open(listing) as fh:
         except ValueError:
             written = 0.0
         is_required = cutoff is None or written <= cutoff
-        actual = sizes.get(os.path.normpath(name))
-        problem = None
-        if actual is None:
+        path = os.path.join(root, name)
+        try:
+            actual = os.stat(path).st_size
+            problem = None
+            if expected >= 0 and actual != expected:
+                problem = f"{name} is {actual}B, expected {expected}B"
+        except OSError:
             problem = "missing " + name
-        elif expected >= 0 and actual != expected:
-            problem = f"{name} is {actual}B, expected {expected}B"
+            actual = None
         if not is_required:
             late += 1
             if problem:

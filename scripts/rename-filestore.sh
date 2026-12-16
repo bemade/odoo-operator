@@ -36,15 +36,20 @@
 #
 # Verification runs BEFORE the rename, so an incomplete tree is never mutated.
 #
+# Checking every file is opt-in (VERIFY_FILESTORE), for storage whose driver
+# behaves as above.  By default only an absent source tree is checked against
+# the database: that catches the empty mount, not a partial clone.
+#
 # Runs as root.  The CSI snapshot clone can hand the whole tree back as
 # root:root (JuiceFS CSI < v0.31.6 runs `juicefs clone` without -p), and
 # kubelet never applies fsGroup on a JuiceFS RWX mount
 # (fsGroupPolicy=ReadWriteOnceWithFSType), so as uid 100 the rename below
 # dies with EACCES and Odoo could not write the tree afterwards either.
-# Same trap restore-extract.sh documents; same remedy: fix the owner at the
-# end.  A driver that preserves ownership leaves nothing to fix, so only the
-# entries with the wrong owner are changed: an unconditional `chown -R` writes
-# to every inode, which took 19 of the 35 minutes of a 134k-file refresh.
+# Same trap restore-extract.sh documents; same remedy: chown at the end.  It
+# is the same kind of driver flaw, so the recursive chown comes with
+# VERIFY_FILESTORE too: on a driver that preserves ownership it rewrites every
+# inode for nothing (19 of the 35 minutes of a 134k-file refresh).  By default
+# only the folders this step relies on are handed over.
 #
 # Some attachments are legitimately absent: the snapshot is requested before
 # the DB dump starts, so on a busy instance rows created in between reference
@@ -60,6 +65,8 @@
 #   FILESTORE_PIT   — RFC 3339 UTC point in time of the source snapshot; without
 #                     it every referenced file is required
 #   FILESTORE_OWNER — uid:gid to hand the tree to (default 100:101, odoo)
+#   VERIFY_FILESTORE — "true" to check every attachment before the rename and
+#                     reset the owner of the whole tree after it
 
 set -euo pipefail
 
@@ -74,33 +81,19 @@ fi
 MOUNT="${FILESTORE:-/var/lib/odoo}"
 FS="${MOUNT}/filestore"
 OWNER="${FILESTORE_OWNER:-100:101}"
+VERIFY="${VERIFY_FILESTORE:-false}"
 SRC_DIR="${FS}/${SRC_DB}"
 TGT_DIR="${FS}/${TGT_DB}"
 
-# Hand the whole mount — not just filestore/<tgt> — to the odoo uid.  Odoo
-# lazily mkdirs sessions/ at the mount root on first request, and a
-# root-owned, non-world-writable root there is the health-500 in #156.
+# The mount root always goes to the odoo uid, not just filestore/<tgt>: Odoo
+# lazily mkdirs sessions/ there on first request, and a root-owned,
+# non-world-writable root is the health-500 in #156.
 finish() {
-    python3 -c '
-import os, sys
-mount, owner = sys.argv[1:3]
-uid, gid = (int(x) for x in owner.split(":"))
-seen = changed = 0
-def fix(path, st):
-    global seen, changed
-    seen += 1
-    if (st.st_uid, st.st_gid) != (uid, gid):
-        os.chown(path, uid, gid, follow_symlinks=False)
-        changed += 1
-def stop(error):
-    raise error
-fix(mount, os.lstat(mount))
-for folder, _, _ in os.walk(mount, onerror=stop):
-    with os.scandir(folder) as entries:
-        for entry in entries:
-            fix(entry.path, entry.stat(follow_symlinks=False))
-print(f"owner {owner}: {changed} of {seen} entries changed")
-' "$MOUNT" "$OWNER"
+    if [ "$VERIFY" = true ]; then
+        chown -R "$OWNER" "$MOUNT"
+    else
+        chown "$OWNER" "$MOUNT" "$FS" "$TGT_DIR"
+    fi
     echo "=== Filestore rename complete (owner $OWNER) ==="
 }
 
@@ -111,15 +104,11 @@ not_landed() {
     exit 1
 }
 
-echo "=== Rename filestore: $SRC_DIR -> $TGT_DIR (verified against $DB_NAME) ==="
+echo "=== Rename filestore: $SRC_DIR -> $TGT_DIR (check every file: $VERIFY) ==="
 
-if [ "$SRC_DB" = "$TGT_DB" ]; then
-    # Source and target share a db name (e.g. spec.database.name pinned to
-    # the same value on both instances).  The snapshot already placed the
-    # filestore under the right name — nothing to rename, but still verify.
-    echo "Source and target db names identical — nothing to rename"
-    VERIFY_DIR="$TGT_DIR"
-elif [ -d "$SRC_DIR" ]; then
+# With identical db names (e.g. spec.database.name pinned to the same value on
+# both instances) SRC_DIR is TGT_DIR, so the first branch covers that too.
+if [ -d "$SRC_DIR" ]; then
     VERIFY_DIR="$SRC_DIR"
 elif [ -d "$TGT_DIR" ]; then
     # An earlier attempt of this Job already renamed the tree.
@@ -139,14 +128,15 @@ else
 fi
 
 # Verify BEFORE mutating, so a partially-populated tree is never renamed.
-verify_filestore "$VERIFY_DIR" || not_landed
-if [ "$SRC_DB" = "$TGT_DB" ]; then
-    mkdir -p "$TGT_DIR"   # absent is fine here only when nothing was required
+if [ "$VERIFY" = true ]; then
+    verify_filestore "$VERIFY_DIR" || not_landed
 fi
 
-# With identical db names SRC_DIR is TGT_DIR: already in place, and merging a
+# With identical db names the tree is already in place, and merging a
 # directory into itself would fail.
-if [ "$VERIFY_DIR" = "$SRC_DIR" ] && [ "$SRC_DIR" != "$TGT_DIR" ]; then
+if [ "$SRC_DIR" = "$TGT_DIR" ]; then
+    echo "Source and target db names identical — nothing to rename"
+elif [ "$VERIFY_DIR" = "$SRC_DIR" ]; then
     if [ ! -e "$TGT_DIR" ]; then
         # Fast path: atomic rename within the same filesystem.
         mv "$SRC_DIR" "$TGT_DIR"
@@ -163,6 +153,8 @@ import shutil, sys
 shutil.copytree(sys.argv[1], sys.argv[2], dirs_exist_ok=True)
 " "$SRC_DIR" "$TGT_DIR"
         rm -rf "$SRC_DIR"
+        # copytree ran as root, so what it copied belongs to root.
+        chown -R "$OWNER" "$TGT_DIR"
     fi
 fi
 

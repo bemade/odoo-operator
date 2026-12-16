@@ -5,6 +5,7 @@ use k8s_openapi::api::{
         Container, PersistentVolumeClaim, PersistentVolumeClaimVolumeSource, SecurityContext,
         TypedObjectReference, Volume, VolumeMount,
     },
+    storage::v1::StorageClass,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kube::runtime::events::EventType;
@@ -666,7 +667,7 @@ impl State for CloningFromSource {
                 || (refresh.spec.filestore_method == FilestoreMethod::Auto
                     && !can_refresh_with_snapshot(&source_instance, instance));
             if use_copy && !db_done {
-                // The copy Job verifies the copied tree against the clone's
+                // The copy Job may verify the copied tree against the clone's
                 // `ir_attachment`, which is complete only once the DB clone
                 // succeeded, and is in the temp DB (`cloned_db`) until the
                 // cutover; the live DB still holds the old staging data.
@@ -678,6 +679,7 @@ impl State for CloningFromSource {
                     "filestore copy waits for the DB clone to succeed"
                 );
             } else if use_copy {
+                let verify = verify_cloned_filestore(&ctx.client, refresh, instance).await?;
                 let job = build_filestore_clone_job(
                     &refresh.name_any(),
                     &ns,
@@ -692,6 +694,7 @@ impl State for CloningFromSource {
                     // the cutover (target_db on a legacy, pre-deferred-cutover
                     // refresh, whose clone Job already cut over).
                     cloned_db,
+                    verify,
                 );
                 let jobs_api: Api<Job> = Api::namespaced(ctx.client.clone(), &ns);
                 let created = jobs_api.create(&PostParams::default(), &job).await?;
@@ -870,7 +873,7 @@ impl State for CloningFromSource {
                 // recreated one, and wait for Bound so the Job's pod doesn't
                 // sit Pending on an absent volume.
                 //
-                // The rename Job verifies the filestore against the clone's
+                // The rename Job may verify the filestore against the clone's
                 // `ir_attachment`, so it also waits for the DB clone to have
                 // succeeded (a still-loading clone has a partial
                 // ir_attachment) and reads the DB the clone is in: the temp
@@ -894,6 +897,7 @@ impl State for CloningFromSource {
                         .unwrap_or_else(|| format!("{}-src", refresh.name_any()));
                     let snap = snapshots.get_opt(&snap_name).await.ok().flatten();
                     let filestore_pit = filestore_point_in_time(snap.as_ref(), refresh);
+                    let verify = verify_cloned_filestore(&ctx.client, refresh, instance).await?;
                     let job = build_filestore_rename_job(
                         &refresh.name_any(),
                         &ns,
@@ -905,6 +909,7 @@ impl State for CloningFromSource {
                         &target_db,
                         cloned_db,
                         filestore_pit.as_deref(),
+                        verify,
                     );
                     let jobs_api: Api<Job> = Api::namespaced(ctx.client.clone(), &ns);
                     let created = jobs_api.create(&PostParams::default(), &job).await?;
@@ -1113,6 +1118,7 @@ fn build_filestore_clone_job(
     target_db: &str,
     target_conf: &str,
     verify_db: &str,
+    verify: bool,
 ) -> Job {
     // Target filestore is already in the standard odoo_volumes() set; we
     // just need to add a second mount for the source PVC (read-only).
@@ -1138,8 +1144,10 @@ fn build_filestore_clone_job(
         env("SRC_DB", source_db),
         env("TGT_DB", target_db),
         // The script copies into a sibling dir, verifies the copy against
-        // `verify_db`'s ir_attachment, and only then swaps it in.  The
+        // `verify_db`'s ir_attachment (every file if `verify`, else only when
+        // the source tree is absent), and only then swaps it in.  The
         // connection comes from the target conf, like the rename Job's.
+        env("VERIFY_FILESTORE", if verify { "true" } else { "false" }),
         env("DB_NAME", verify_db),
         secret_env("HOST", target_conf, "db_host"),
         secret_env("PORT", target_conf, "db_port"),
@@ -1181,8 +1189,9 @@ fn build_filestore_clone_job(
 /// The container runs as root, overriding the pod-level uid-100 context
 /// from `OdooJobBuilder`: the CSI clone can hand the tree back `root:root`
 /// (JuiceFS CSI < v0.31.6 clones without `-p`) and kubelet skips fsGroup
-/// on that RWX mount, so as uid 100 the `mv` dies with EACCES.  The script
-/// chowns the whole mount back to 100:101 before it exits (issue #156).
+/// on that RWX mount, so as uid 100 the `mv` dies with EACCES.  Before it
+/// exits the script hands the mount root and the filestore folders back to
+/// 100:101 (issue #156), and the whole tree when `verify` is set.
 #[allow(clippy::too_many_arguments)]
 fn build_filestore_rename_job(
     crd_name: &str,
@@ -1195,16 +1204,19 @@ fn build_filestore_rename_job(
     target_db: &str,
     verify_db: &str,
     filestore_pit: Option<&str>,
+    verify: bool,
 ) -> Job {
     let mut envs = vec![
         env("SRC_DB", source_db),
         env("TGT_DB", target_db),
         env("FILESTORE", "/var/lib/odoo"),
-        // The script verifies the cloned filestore against ir_attachment
-        // before it renames anything: an absent or short file is otherwise
+        // Whether the script checks every cloned file against ir_attachment
+        // before it renames anything, and chowns the whole tree after.  An
+        // absent source tree is checked regardless: it is otherwise
         // indistinguishable from "this database has no attachments", and
         // guessing optimistically yields a green refresh with every
         // attachment silently missing.  The DB is the only authority.
+        env("VERIFY_FILESTORE", if verify { "true" } else { "false" }),
         // `verify_db` is the DB the clone is in (the temp DB until the
         // cutover), not `target_db`, which still holds the old staging data.
         env("DB_NAME", verify_db),
@@ -1531,6 +1543,42 @@ fn filestore_skip_reason(
     }
 }
 
+/// StorageClass annotation that turns on the per-file check of a cloned
+/// filestore for every refresh onto that class.  It sits on the class because
+/// the check works around its CSI driver, not around any one instance.
+const VERIFY_FILESTORE_ANNOTATION: &str = "bemade.org/verify-cloned-filestore";
+
+/// Whether this refresh checks every cloned file: `spec.verifyFilestore` when
+/// set, otherwise the annotation on the target's StorageClass.  A class that
+/// doesn't exist doesn't opt in; one that can't be read is an error, retried on
+/// the next reconcile, rather than a check silently skipped.
+async fn verify_cloned_filestore(
+    client: &kube::Client,
+    refresh: &OdooStagingRefreshJob,
+    target: &OdooInstance,
+) -> Result<bool> {
+    if let Some(verify) = refresh.spec.verify_filestore {
+        return Ok(verify);
+    }
+    let Some(class) = sc(target) else {
+        return Ok(false);
+    };
+    let classes: Api<StorageClass> = Api::all(client.clone());
+    Ok(classes
+        .get_opt(class)
+        .await?
+        .is_some_and(|c| class_opts_into_verify(&c)))
+}
+
+fn class_opts_into_verify(class: &StorageClass) -> bool {
+    class
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(VERIFY_FILESTORE_ANNOTATION))
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
 fn can_refresh_with_snapshot(source_instance: &OdooInstance, dest_instance: &OdooInstance) -> bool {
     sc(source_instance).is_some() && sc(source_instance) == sc(dest_instance)
 }
@@ -1614,6 +1662,7 @@ mod tests {
                 },
                 filestore_method: FilestoreMethod::Snapshot,
                 skip_filestore: false,
+                verify_filestore: None,
                 neutralize: true,
                 webhook: None,
             },
@@ -1639,6 +1688,7 @@ mod tests {
             "odoo_tgt",
             "odoo_tgt_refresh_0123abcd",
             Some("2026-01-01T00:00:00Z"),
+            true,
         );
         let pod = job.spec.unwrap().template.spec.unwrap();
         let container = &pod.containers[0];
@@ -1673,6 +1723,7 @@ mod tests {
             "odoo_tgt",
             "odoo_tgt_refresh_0123abcd",
             Some("2026-01-01T00:00:00Z"),
+            true,
         );
         let spec = job.spec.unwrap();
         assert!(
@@ -1702,7 +1753,24 @@ mod tests {
         }
     }
 
-    /// The copy Job verifies its copy against `ir_attachment` before swapping
+    #[test]
+    fn storage_class_opts_into_verify_by_annotation() {
+        let class = |value: Option<&str>| StorageClass {
+            metadata: ObjectMeta {
+                annotations: value
+                    .map(|v| [(VERIFY_FILESTORE_ANNOTATION.to_string(), v.to_string())].into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(class_opts_into_verify(&class(Some("true"))));
+        assert!(class_opts_into_verify(&class(Some("True"))));
+        assert!(!class_opts_into_verify(&class(Some("false"))));
+        assert!(!class_opts_into_verify(&class(Some(""))));
+        assert!(!class_opts_into_verify(&class(None)));
+    }
+
+    /// The copy Job can verify its copy against `ir_attachment` before swapping
     /// it in, so it needs a DB connection, and the database it is handed is
     /// the one the copy is checked against.  The script must also find
     /// `verify_filestore` already defined in its command text.
@@ -1719,6 +1787,7 @@ mod tests {
             "odoo_tgt",
             "staging-odoo-conf",
             "odoo_verify",
+            true,
         );
         let container = &job.spec.unwrap().template.spec.unwrap().containers[0];
         let envs = container.env.clone().unwrap_or_default();
@@ -1768,6 +1837,7 @@ mod tests {
             "odoo_tgt",
             "odoo_tgt_refresh_0123abcd",
             None,
+            true,
         )
         .spec
         .unwrap();
@@ -1887,6 +1957,7 @@ mod tests {
             "odoo_tgt",
             "odoo_tgt_refresh_0123abcd",
             None,
+            true,
         );
         let cmd = job.spec.unwrap().template.spec.unwrap().containers[0]
             .command

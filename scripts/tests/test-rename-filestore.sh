@@ -15,8 +15,7 @@
 #   2. Merge path     — target pre-exists → copytree merge + drop src
 #   3. Identical names— SRC_DB == TGT_DB → no-op, verify in place
 #   4. Nothing to do  — no dirs and no attachments referenced → create tgt
-#   5. Ownership      — root-owned clone → uid 100 can write afterwards,
-#                       and a second run has no owner left to change
+#   5. Ownership      — root-owned clone → uid 100 can write afterwards
 #                       (docker; skipped when docker is unavailable)
 #   6. Not landed     — no dirs but attachments referenced → fail, create nothing
 #   7. Incomplete     — a referenced file missing → fail, source untouched
@@ -31,6 +30,12 @@
 #  14. Real SQL       — the listing query against PostgreSQL with a non-UTC
 #                       session TimeZone classifies old/new correctly
 #                       (docker; skipped when docker is unavailable)
+#
+# Cases 1-14 run with VERIFY_FILESTORE=true.  Without it (the default):
+#  15. Incomplete     — renamed without asking the database anything
+#  16. Not landed     — no dirs but attachments referenced → still fail
+#  17. Ownership      — only the folders the step relies on change owner, and
+#                       uid 100 can write (docker)
 
 set -euo pipefail
 
@@ -47,6 +52,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 # Cases run unprivileged, so point the script's final chown at ourselves
 # (a no-op for a non-root caller).  Case 5 exercises the real 100:101 contract.
 export FILESTORE_OWNER="$(id -u):$(id -g)"
+export VERIFY_FILESTORE=true
 
 # ── psql stub ────────────────────────────────────────────────────────────
 # The script asks the database one thing: the "store_fname|file_size|epoch"
@@ -58,6 +64,7 @@ PG_CTR=""   # case 14's PostgreSQL container, removed on any exit
 trap 'rm -rf "$STUB_DIR"; [ -z "$PG_CTR" ] || docker rm -f "$PG_CTR" >/dev/null 2>&1 || true' EXIT
 cat > "$STUB_DIR/psql" <<'EOF'
 #!/usr/bin/env bash
+[ -z "${PSQL_CALLED:-}" ] || touch "$PSQL_CALLED"
 cat "$ATTACHMENTS_FILE"
 EOF
 chmod +x "$STUB_DIR/psql"
@@ -162,8 +169,7 @@ if command -v docker >/dev/null 2>&1; then
         echo content-a > /var/lib/odoo/filestore/odoo_src/aa/f1 &&
         chown -R 0:0 /var/lib/odoo && chmod -R u=rwX,go=rX /var/lib/odoo'
     echo "aa/f1|10|0" > "$ATTACHMENTS_FILE"
-    run_case5() {
-        docker run --rm -u 0 \
+    docker run --rm -u 0 \
         -v "$ROOT:/var/lib/odoo" \
         -v "$SCRIPT:/rename-filestore.sh:ro" \
         -v "$LIB:/filestore-verify.sh:ro" \
@@ -171,16 +177,10 @@ if command -v docker >/dev/null 2>&1; then
         -v "$ATTACHMENTS_FILE:/attachments:ro" \
         -e PATH=/stub:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         -e ATTACHMENTS_FILE=/attachments \
-        -e HOST -e PORT -e USER -e PASSWORD -e DB_NAME \
+        -e HOST -e PORT -e USER -e PASSWORD -e DB_NAME -e VERIFY_FILESTORE \
         -e SRC_DB=odoo_src -e TGT_DB=odoo_tgt -e FILESTORE=/var/lib/odoo \
-        alpine:3.20 sh -c 'apk add -q bash python3 && bash /rename-filestore.sh'
-    }
-    # A dangling symlink must be re-owned itself, not followed.
-    docker run --rm -u 0 -v "$ROOT:/w" alpine:3.20 ln -s /nonexistent /w/dangling
-    OUT=$(run_case5) || { echo "$OUT" >&2; cleanup_case5; fail "case5: script failed on a root-owned tree"; }
-    WRONG=$(docker run --rm -u 0 -v "$ROOT:/w" alpine:3.20 \
-        sh -c 'find /w \( ! -user 100 -o ! -group 101 \)')
-    [ -z "$WRONG" ] || { cleanup_case5; fail "case5: wrong owner left on: $WRONG"; }
+        alpine:3.20 sh -c 'apk add -q bash python3 && bash /rename-filestore.sh' >/dev/null \
+        || { cleanup_case5; fail "case5: script failed on a root-owned tree"; }
     # Explicitly no fsGroup — the script's contract, not kubelet's.
     docker run --rm -u 100:101 -v "$ROOT:/var/lib/odoo" alpine:3.20 sh -c '
         [ "$(cat /var/lib/odoo/filestore/odoo_tgt/aa/f1)" = content-a ] || exit 10
@@ -188,10 +188,6 @@ if command -v docker >/dev/null 2>&1; then
         mkdir /var/lib/odoo/sessions || exit 12
         mkdir /var/lib/odoo/filestore/odoo_tgt/bb || exit 13' \
         || { rc=$?; cleanup_case5; fail "case5: uid 100 cannot use the tree after rename (rc=$rc)"; }
-    # uid 100's own new entries above are 100:101 too: nothing left to change.
-    OUT=$(run_case5) || { echo "$OUT" >&2; cleanup_case5; fail "case5: second run failed"; }
-    echo "$OUT" | grep -q "owner 100:101: 0 of " \
-        || { echo "$OUT" >&2; cleanup_case5; fail "case5: correct owners were rewritten"; }
     cleanup_case5
     echo "ok: case5 root-owned clone is usable by uid 100 afterwards"
 else
@@ -406,6 +402,88 @@ EOF
     echo "ok: case14 real listing query classifies old/new under a non-UTC TimeZone"
 else
     echo "skip: case14 (docker not available)"
+fi
+
+# ── Default: no file check, no recursive chown ───────────────────────────
+unset VERIFY_FILESTORE
+
+# ── Case 15: an incomplete tree is renamed, without any query ────────────
+setup_case
+mkdir -p "$FS/odoo_src"
+echo "content-a" > "$FS/odoo_src/aa"
+echo "bb|10|0" > "$ATTACHMENTS_FILE"        # referenced, absent
+PSQL_CALLED="$ROOT/psql-called" SRC_DB=odoo_src TGT_DB=odoo_tgt FILESTORE="$ROOT" \
+    bash "$SCRIPT" >/dev/null || fail "case15: failed although the check is off"
+[ -f "$FS/odoo_tgt/aa" ]      || fail "case15: tree not renamed"
+[ ! -e "$ROOT/psql-called" ] || fail "case15: queried the database although the check is off"
+teardown_case
+echo "ok: case15 default renames without checking"
+
+# ── Case 16: empty mount, attachments referenced → fail all the same ─────
+setup_case
+echo "aa/f1|10|0" > "$ATTACHMENTS_FILE"
+for tgt in odoo_tgt odoo_src; do            # different, then identical db names
+    if SRC_DB=odoo_src TGT_DB=$tgt FILESTORE="$ROOT" bash "$SCRIPT" >/dev/null 2>&1; then
+        fail "case16: empty mount accepted although files are referenced (target $tgt)"
+    fi
+    [ ! -e "$FS/$tgt" ] || fail "case16: empty target dir created (target $tgt)"
+done
+teardown_case
+echo "ok: case16 default still refuses an empty mount"
+
+# ── Case 17: ownership without the recursive chown (docker) ──────────────
+# The driver preserved the files' owner but not the mount root's.  The root
+# must become usable; a file inside, root-owned here as a marker, must not be
+# touched, which is what shows that the tree was not walked.  Then the two
+# paths on which the script itself creates entries as root: merge, and an
+# attachment-free database.
+if command -v docker >/dev/null 2>&1; then
+    in_ctr() { docker run --rm -u "$1" -v "$ROOT:/var/lib/odoo" alpine:3.20 sh -c "$2"; }
+    run_default() {
+        docker run --rm -u 0 \
+            -v "$ROOT:/var/lib/odoo" -v "$SCRIPT:/rename-filestore.sh:ro" \
+            -v "$LIB:/filestore-verify.sh:ro" -v "$STUB_DIR:/stub:ro" \
+            -v "$ATTACHMENTS_FILE:/attachments:ro" \
+            -e PATH=/stub:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -e ATTACHMENTS_FILE=/attachments \
+            -e HOST -e PORT -e USER -e PASSWORD -e DB_NAME \
+            -e SRC_DB=odoo_src -e TGT_DB=odoo_tgt -e FILESTORE=/var/lib/odoo \
+            alpine:3.20 sh -c 'apk add -q bash python3 && bash /rename-filestore.sh' >/dev/null
+    }
+    finish_case17() {
+        in_ctr 0 "chown -R $(id -u):$(id -g) /var/lib/odoo" 2>/dev/null || true
+        teardown_case
+    }
+    case17_fail() { finish_case17; fail "case17: $1"; }
+    USABLE='cd /var/lib/odoo && mkdir -p sessions filestore/odoo_tgt/new &&
+            touch filestore/odoo_tgt/new/f'
+
+    setup_case
+    in_ctr 0 'cd /var/lib/odoo && mkdir -p filestore/odoo_src/aa &&
+              echo a > filestore/odoo_src/aa/f1 && echo m > filestore/odoo_src/aa/marker &&
+              chown -R 100:101 filestore && chown 0:0 . filestore/odoo_src/aa/marker && chmod 755 .'
+    run_default                || case17_fail "script failed"
+    in_ctr 100:101 "$USABLE"   || case17_fail "uid 100 cannot use the tree after rename"
+    [ "$(in_ctr 0 'stat -c %u /var/lib/odoo/filestore/odoo_tgt/aa/marker')" = 0 ] \
+        || case17_fail "the whole tree was chowned"
+    finish_case17
+
+    setup_case
+    in_ctr 0 'cd /var/lib/odoo && mkdir -p filestore/odoo_src/aa filestore/odoo_tgt &&
+              echo a > filestore/odoo_src/aa/f1 && chown -R 100:101 .'
+    run_default              || case17_fail "script failed on the merge path"
+    in_ctr 100:101 "$USABLE" || case17_fail "uid 100 cannot use the merged tree"
+    [ -z "$(in_ctr 0 'find /var/lib/odoo ! -user 100')" ] \
+        || case17_fail "the merge left root-owned entries"
+    finish_case17
+
+    setup_case
+    run_default              || case17_fail "script failed on an attachment-free database"
+    in_ctr 100:101 "$USABLE" || case17_fail "uid 100 cannot use the new, empty tree"
+    finish_case17
+    echo "ok: case17 default hands over the folders without walking the tree"
+else
+    echo "skip: case17 (docker not available)"
 fi
 
 echo "PASS: all rename-filestore.sh cases"

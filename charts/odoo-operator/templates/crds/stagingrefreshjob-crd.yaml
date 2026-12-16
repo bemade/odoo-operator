@@ -75,6 +75,13 @@ spec:
                 required:
                 - instanceName
                 type: object
+              verifyFilestore:
+                description: |-
+                  Check every attachment the cloned database references (present, right size) before the filestore is put in place, and reset the owner of every file after a snapshot clone.  For storage whose CSI driver can report a volume as ready before it is populated, or that loses file ownership.  Slow on a network filesystem: it visits every file.
+
+                  Unset follows the target's StorageClass: on when it is annotated `bemade.org/verify-cloned-filestore: "true"`, off otherwise.  A source filestore that is absent altogether, while the database references files, always fails the refresh.
+                nullable: true
+                type: boolean
               webhook:
                 description: WebhookConfig defines an optional webhook callback for job completion notifications.
                 nullable: true
