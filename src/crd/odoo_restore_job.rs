@@ -63,6 +63,15 @@ pub struct OdooRestoreJobSpec {
     #[serde(default = "default_true")]
     pub neutralize: bool,
 
+    /// Seconds the Kubernetes Job may run before it is stopped and the
+    /// restore marked failed.  Defaults to 3600 (1 hour).  Raise it when a large
+    /// backup cannot be downloaded, unpacked and loaded in that time.
+    /// Read when the Job is created: changing it later does not affect a Job
+    /// that is already running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub active_deadline_seconds: Option<i64>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<WebhookConfig>,
 }

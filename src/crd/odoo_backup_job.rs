@@ -47,6 +47,15 @@ pub struct OdooBackupJobSpec {
     #[serde(default = "default_true")]
     pub with_filestore: bool,
 
+    /// Seconds the Kubernetes Job may run before it is stopped and the
+    /// backup marked failed.  Defaults to 5400 (90 minutes).  Raise it when a large
+    /// database or filestore cannot be dumped and uploaded in that time.
+    /// Read when the Job is created: changing it later does not affect a Job
+    /// that is already running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub active_deadline_seconds: Option<i64>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<WebhookConfig>,
 }

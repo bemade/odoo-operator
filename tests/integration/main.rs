@@ -22,6 +22,7 @@ mod finalizer_postgres_cleanup_failure;
 mod finalizer_scale_down;
 mod gc;
 mod init_job;
+mod job_deadline;
 mod migrate_database;
 mod migrate_filestore;
 mod orphaned_jobs;

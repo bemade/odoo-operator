@@ -32,6 +32,15 @@ pub struct OdooUpgradeJobSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_time: Option<String>,
 
+    /// Seconds the Kubernetes Job may run before it is stopped and the
+    /// upgrade marked failed.  Defaults to 3600 (1 hour).  Raise it when a module
+    /// migration on a large database needs longer.
+    /// Read when the Job is created: changing it later does not affect a Job
+    /// that is already running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub active_deadline_seconds: Option<i64>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<WebhookConfig>,
 }

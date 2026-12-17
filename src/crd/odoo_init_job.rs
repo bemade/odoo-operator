@@ -30,6 +30,15 @@ pub struct OdooInitJobSpec {
     #[serde(default)]
     pub demo: bool,
 
+    /// Seconds the Kubernetes Job may run before it is stopped and the
+    /// initialization marked failed.  Defaults to 3600 (1 hour).  Raise it when many
+    /// modules are installed at once.
+    /// Read when the Job is created: changing it later does not affect a Job
+    /// that is already running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub active_deadline_seconds: Option<i64>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<WebhookConfig>,
 }

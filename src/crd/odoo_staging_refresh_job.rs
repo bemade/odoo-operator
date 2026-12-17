@@ -85,6 +85,17 @@ pub struct OdooStagingRefreshJobSpec {
     #[serde(default = "default_true")]
     pub neutralize: bool,
 
+    /// Seconds each data-copying Job of the refresh may run before it is
+    /// stopped and the refresh marked failed.  Applies separately to the
+    /// database clone (default 3600, 1 hour) and to the filestore copy or
+    /// rename (default 7200, 2 hours), not to their total.  The neutralize
+    /// and cutover Job is not affected: it keeps its own short limit.  Read
+    /// when each Job is created: changing it later does not affect a Job that
+    /// is already running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub active_deadline_seconds: Option<i64>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook: Option<WebhookConfig>,
 }

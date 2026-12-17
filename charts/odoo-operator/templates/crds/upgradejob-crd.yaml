@@ -35,6 +35,12 @@ spec:
           spec:
             description: OdooUpgradeJob runs a one-shot module upgrade against an OdooInstance.
             properties:
+              activeDeadlineSeconds:
+                description: 'Seconds the Kubernetes Job may run before it is stopped and the upgrade marked failed.  Defaults to 3600 (1 hour).  Raise it when a module migration on a large database needs longer. Read when the Job is created: changing it later does not affect a Job that is already running.'
+                format: int64
+                minimum: 1.0
+                nullable: true
+                type: integer
               modules:
                 items:
                   type: string
