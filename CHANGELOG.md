@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.11.0](https://github.com/bemade/odoo-operator/compare/v2.10.0...v2.11.0) (2026-12-17)
+
+
+### Features
+
+* **jobs:** make the Job deadline configurable per job CR ([#226](https://github.com/bemade/odoo-operator/issues/226)) ([6ebcf87](https://github.com/bemade/odoo-operator/commit/6ebcf87cf297afb3f70348b5351148fe88fbb2d6)), closes [#171](https://github.com/bemade/odoo-operator/issues/171)
+
 ## [2.10.0](https://github.com/bemade/odoo-operator/compare/v2.9.1...v2.10.0) (2026-12-16)
 
 
