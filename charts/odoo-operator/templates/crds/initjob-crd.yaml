@@ -35,6 +35,12 @@ spec:
           spec:
             description: OdooInitJob runs a one-shot database initialisation job against an OdooInstance.
             properties:
+              activeDeadlineSeconds:
+                description: 'Seconds the Kubernetes Job may run before it is stopped and the initialization marked failed.  Defaults to 3600 (1 hour).  Raise it when many modules are installed at once. Read when the Job is created: changing it later does not affect a Job that is already running.'
+                format: int64
+                minimum: 1.0
+                nullable: true
+                type: integer
               demo:
                 default: false
                 description: Install demo data during database initialization.

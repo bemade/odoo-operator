@@ -73,7 +73,7 @@ impl State for Upgrading {
         }
 
         let job = OdooJobBuilder::new(&format!("{crd_name}-"), &ns, upgrade_job, instance)
-            .active_deadline(3600)
+            .active_deadline(upgrade_job.spec.active_deadline_seconds.unwrap_or(3600))
             .containers(vec![apply_extra_env(
                 Container {
                     name: "odoo-upgrade".into(),

@@ -91,7 +91,8 @@ fn filestore_point_in_time(
 }
 
 /// How long the snapshot path's rename Job may keep retrying verification
-/// while an asynchronous CSI populate lands (see `build_filestore_rename_job`).
+/// while an asynchronous CSI populate lands (see `build_filestore_rename_job`),
+/// unless `spec.activeDeadlineSeconds` says otherwise.
 /// Populate time scales with file count: ~11 min was measured for 67k files,
 /// so ~25 min for 150k; two hours covers roughly 700k files at that rate.
 const RENAME_JOB_DEADLINE_SECS: i64 = 7200;
@@ -100,6 +101,9 @@ const RENAME_JOB_DEADLINE_SECS: i64 = 7200;
 /// retry n waits 10 s * 2^(n-1), capped at 6 min.
 const JOB_BACKOFF_BASE_SECS: i64 = 10;
 const JOB_BACKOFF_CAP_SECS: i64 = 360;
+/// Retries worth about 41 days of backoff, so that counting them stays bounded
+/// whatever deadline a refresh asks for.
+const MAX_OUTLASTING_RETRIES: i32 = 10_000;
 
 /// The smallest `backoffLimit` whose cumulative backoff delay reaches
 /// `deadline_secs`, so that `activeDeadlineSeconds`, not the retry count, is
@@ -112,7 +116,7 @@ const fn backoff_limit_outlasting(deadline_secs: i64) -> i32 {
     let mut retries = 0;
     let mut delay = JOB_BACKOFF_BASE_SECS;
     let mut waited = 0;
-    while waited < deadline_secs {
+    while waited < deadline_secs && retries < MAX_OUTLASTING_RETRIES {
         waited += delay;
         retries += 1;
         delay = if delay * 2 > JOB_BACKOFF_CAP_SECS {
@@ -1087,7 +1091,7 @@ fn build_db_clone_job(
         env("TEMP_DB", temp_db),
     ];
     OdooJobBuilder::new(&format!("{crd_name}-db-"), ns, refresh, instance)
-        .active_deadline(3600)
+        .active_deadline(refresh.spec.active_deadline_seconds.unwrap_or(3600))
         .without_standard_volumes()
         .containers(vec![Container {
             name: "clone-db".into(),
@@ -1157,7 +1161,7 @@ fn build_filestore_clone_job(
     let mut mounts = odoo_volume_mounts();
     mounts.push(src_mount);
     OdooJobBuilder::new(&format!("{crd_name}-fs-"), ns, refresh, instance)
-        .active_deadline(7200)
+        .active_deadline(refresh.spec.active_deadline_seconds.unwrap_or(7200))
         .extra_volumes(vec![src_vol])
         .containers(vec![Container {
             name: "clone-filestore".into(),
@@ -1231,8 +1235,12 @@ fn build_filestore_rename_job(
     if let Some(pit) = filestore_pit {
         envs.push(env("FILESTORE_PIT", pit));
     }
+    let deadline = refresh
+        .spec
+        .active_deadline_seconds
+        .unwrap_or(RENAME_JOB_DEADLINE_SECS);
     OdooJobBuilder::new(&format!("{crd_name}-fsrename-"), ns, refresh, instance)
-        .active_deadline(RENAME_JOB_DEADLINE_SECS)
+        .active_deadline(deadline)
         // A PVC restored from a VolumeSnapshot can be Bound, mountable and
         // EMPTY: JuiceFS CSI reports ProvisioningSucceeded once the restore is
         // *scheduled*, then clones in a background Job (measured: ~11 min for a
@@ -1245,7 +1253,7 @@ fn build_filestore_rename_job(
         // The retry COUNT must not be what gives up first: K8s backoff
         // (10 s doubling, capped at 6 min) means 8 retries wait only ~22 min,
         // less than a large populate.  Size the limit so the deadline binds.
-        .backoff_limit(backoff_limit_outlasting(RENAME_JOB_DEADLINE_SECS))
+        .backoff_limit(backoff_limit_outlasting(deadline))
         .containers(vec![Container {
             name: "rename-filestore".into(),
             image: Some(image.into()),
@@ -1664,6 +1672,7 @@ mod tests {
                 skip_filestore: false,
                 verify_filestore: None,
                 neutralize: true,
+                active_deadline_seconds: None,
                 webhook: None,
             },
             status: None,
@@ -1816,6 +1825,85 @@ mod tests {
             defined < script,
             "verify_filestore must be defined before use"
         );
+    }
+
+    fn refresh_jobs(refresh: &OdooStagingRefreshJob) -> [Job; 3] {
+        let inst = instance("staging");
+        [
+            build_db_clone_job(
+                "refresh-x",
+                "ns",
+                "postgres:18-alpine",
+                &inst,
+                refresh,
+                "prod-odoo-conf",
+                "staging-odoo-conf",
+                "odoo_src",
+                "odoo_tgt",
+                "odoo_tgt_refresh_0123abcd",
+            ),
+            build_filestore_clone_job(
+                "refresh-x",
+                "ns",
+                "odoo:19",
+                &inst,
+                refresh,
+                "prod-filestore-pvc",
+                "odoo_src",
+                "odoo_tgt",
+                "staging-odoo-conf",
+                "odoo_tgt",
+                false,
+            ),
+            build_filestore_rename_job(
+                "refresh-x",
+                "ns",
+                "odoo:19",
+                &inst,
+                refresh,
+                "staging-odoo-conf",
+                "odoo_src",
+                "odoo_tgt",
+                "odoo_tgt_refresh_0123abcd",
+                None,
+                false,
+            ),
+        ]
+    }
+
+    fn deadlines(jobs: &[Job]) -> Vec<Option<i64>> {
+        jobs.iter()
+            .map(|j| j.spec.as_ref().unwrap().active_deadline_seconds)
+            .collect()
+    }
+
+    /// `spec.activeDeadlineSeconds` reaches every Job whose run time grows with
+    /// the data, and leaving it unset keeps each Job's own default.
+    #[test]
+    fn refresh_deadline_override_applies_to_data_jobs() {
+        let mut r = refresh("refresh-x");
+        assert_eq!(
+            deadlines(&refresh_jobs(&r)),
+            [Some(3600), Some(7200), Some(7200)]
+        );
+        r.spec.active_deadline_seconds = Some(21_600);
+        let jobs = refresh_jobs(&r);
+        assert_eq!(deadlines(&jobs), [Some(21_600); 3]);
+
+        // The rename Job waits out a snapshot populate by retrying, so a longer
+        // deadline is worthless unless the retries last as long.
+        let retries = jobs[2].spec.as_ref().unwrap().backoff_limit.unwrap();
+        let waited: i64 = (0..retries).map(|n| (10_i64 << n.min(16)).min(360)).sum();
+        assert!(
+            waited >= 21_600,
+            "{retries} retries only wait {waited}s of a 21600s deadline"
+        );
+    }
+
+    /// An absurd deadline must not hang the reconciler counting retries.
+    #[test]
+    fn backoff_limit_is_bounded_for_huge_deadlines() {
+        assert_eq!(backoff_limit_outlasting(i64::MAX), MAX_OUTLASTING_RETRIES);
     }
 
     /// The rename Job's retries exist to outwait an asynchronous CSI populate

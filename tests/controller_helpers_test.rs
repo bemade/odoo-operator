@@ -68,6 +68,7 @@ fn test_init_job(name: &str) -> OdooInitJob {
             },
             modules: vec!["base".to_string()],
             demo: false,
+            active_deadline_seconds: None,
             webhook: None,
         },
         status: None,

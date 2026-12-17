@@ -301,6 +301,28 @@ spec:
   neutralize: true
 ```
 
+### Job time limits
+
+The operator stops a job that runs too long and marks it failed. For a large
+database or filestore, raise the limit with `spec.activeDeadlineSeconds`:
+
+```yaml
+spec:
+  activeDeadlineSeconds: 21600  # 6 hours
+```
+
+| Resource | Default |
+|---|---|
+| `OdooInitJob` | 3600 (1 hour) |
+| `OdooUpgradeJob` | 3600 (1 hour) |
+| `OdooRestoreJob` | 3600 (1 hour) |
+| `OdooBackupJob` | 5400 (90 minutes) |
+| `OdooStagingRefreshJob` | 3600 for the database clone, 7200 for the filestore; a value set here applies to each |
+
+The limit is read when the job starts. To extend one that is already running,
+patch `spec.activeDeadlineSeconds` on the underlying `batch/v1` Job, named in
+`status.jobName`.
+
 ## Upgrading
 
 ```bash

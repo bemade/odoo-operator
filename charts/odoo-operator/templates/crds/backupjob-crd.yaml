@@ -38,6 +38,12 @@ spec:
           spec:
             description: OdooBackupJob runs a one-shot backup of an OdooInstance to S3.
             properties:
+              activeDeadlineSeconds:
+                description: 'Seconds the Kubernetes Job may run before it is stopped and the backup marked failed.  Defaults to 5400 (90 minutes).  Raise it when a large database or filestore cannot be dumped and uploaded in that time. Read when the Job is created: changing it later does not affect a Job that is already running.'
+                format: int64
+                minimum: 1.0
+                nullable: true
+                type: integer
               destination:
                 description: BackupDestination specifies where to store the backup artifact.
                 properties:

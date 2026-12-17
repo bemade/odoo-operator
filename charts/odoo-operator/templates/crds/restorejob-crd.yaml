@@ -38,6 +38,12 @@ spec:
           spec:
             description: OdooRestoreJob restores an OdooInstance from a backup artifact.
             properties:
+              activeDeadlineSeconds:
+                description: 'Seconds the Kubernetes Job may run before it is stopped and the restore marked failed.  Defaults to 3600 (1 hour).  Raise it when a large backup cannot be downloaded, unpacked and loaded in that time. Read when the Job is created: changing it later does not affect a Job that is already running.'
+                format: int64
+                minimum: 1.0
+                nullable: true
+                type: integer
               format:
                 default: zip
                 description: BackupFormat specifies the format of the backup artifact.

@@ -232,7 +232,7 @@ impl State for BackingUp {
         info!(%crd_name, %dump_image, server_major = %major, "selected pg client image for backup dump");
 
         let mut builder = OdooJobBuilder::new(&format!("{crd_name}-"), &ns, backup_job, instance)
-            .active_deadline(5400)
+            .active_deadline(backup_job.spec.active_deadline_seconds.unwrap_or(5400))
             .without_standard_volumes()
             .extra_volumes(vec![workspace_vol, filestore_vol])
             .init_containers(vec![

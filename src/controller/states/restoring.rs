@@ -338,7 +338,7 @@ impl State for Restoring {
         };
 
         let job = OdooJobBuilder::new(&format!("{crd_name}-"), &ns, restore_job, instance)
-            .active_deadline(3600)
+            .active_deadline(restore_job.spec.active_deadline_seconds.unwrap_or(3600))
             .without_standard_volumes()
             .extra_volumes(vec![workspace_vol, filestore_vol])
             .init_containers(init_containers)

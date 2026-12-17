@@ -87,7 +87,7 @@ pub fn build_init_job(
     init_job: &OdooInitJob,
 ) -> Job {
     OdooJobBuilder::new(&format!("{cr_name}-"), ns, init_job, instance)
-        .active_deadline(3600)
+        .active_deadline(init_job.spec.active_deadline_seconds.unwrap_or(3600))
         .containers(vec![{
             let mut odoo_args = vec![
                 "-i".to_string(),

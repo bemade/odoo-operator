@@ -37,6 +37,12 @@ spec:
           spec:
             description: 'OdooStagingRefreshJob populates or refreshes a staging OdooInstance from a live source instance.  DB is streamed via `pg_dump | pg_restore`; filestore is rsync''d (Phase 1) or CSI-cloned from a VolumeSnapshot (Phase 2, opt-in via `filestoreMethod: snapshot`).  Neutralization and mail-server verification from the existing restore pipeline run after both transfers succeed.'
             properties:
+              activeDeadlineSeconds:
+                description: 'Seconds each data-copying Job of the refresh may run before it is stopped and the refresh marked failed.  Applies separately to the database clone (default 3600, 1 hour) and to the filestore copy or rename (default 7200, 2 hours), not to their total.  The neutralize and cutover Job is not affected: it keeps its own short limit.  Read when each Job is created: changing it later does not affect a Job that is already running.'
+                format: int64
+                minimum: 1.0
+                nullable: true
+                type: integer
               filestoreMethod:
                 default: auto
                 description: FilestoreMethod selects how the filestore is copied from source to target. The `Auto` variant picks `Snapshot` when a VolumeSnapshotClass covers the filestore's StorageClass, falling back to `Copy` otherwise.  `Copy` (F2) is implemented in Phase 1; `Snapshot` (F1) is Phase 2.
